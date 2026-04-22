@@ -133,6 +133,10 @@ html,body{
 .case-btn-minus{background:var(--surf);color:var(--txt2);}
 @media (prefers-color-scheme:dark){.case-btn-minus{background:var(--surf2);color:var(--txt2);}}
 
+.half-row{display:flex;gap:5px;margin-top:6px;}
+.half-btn{flex:1;padding:7px 4px;border-radius:6px;border:1px solid var(--border);background:var(--surf);color:var(--txt2);font-size:11px;font-weight:500;cursor:pointer;}
+.half-btn:active{background:var(--surf2);}
+
 .exp-card{background:var(--surf);border:1px solid var(--border);border-radius:12px;padding:16px;margin-bottom:12px;}
 .exp-card h3{font-size:15px;font-weight:600;margin-bottom:6px;color:var(--txt);}
 .exp-card p{font-size:13px;color:var(--txt2);margin-bottom:14px;}
@@ -301,6 +305,89 @@ html,body{
 </div>
 
 <div class="toast" id="toast"></div>
+
+<div id="sync-indicator" style="position:fixed;top:env(safe-area-inset-top);right:10px;z-index:30;font-size:11px;padding:4px 10px;border-radius:99px;background:rgba(29,158,117,0.9);color:white;opacity:0;transition:opacity 0.3s;pointer-events:none;">同期中...</div>
+
+<script type="module">
+import { initializeApp } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-app.js";
+import { getFirestore, doc, setDoc, onSnapshot, enableIndexedDbPersistence } from "https://www.gstatic.com/firebasejs/10.12.0/firebase-firestore.js";
+
+const firebaseConfig = {
+  apiKey: "AIzaSyBWwUlrWPYbW_7_UrvOEFZbbRvJ4bJYEhM",
+  authDomain: "senjin-tanaapp.firebaseapp.com",
+  projectId: "senjin-tanaapp",
+  storageBucket: "senjin-tanaapp.firebasestorage.app",
+  messagingSenderId: "405728808827",
+  appId: "1:405728808827:web:52435cce2946a7295ef7de"
+};
+
+const fbApp = initializeApp(firebaseConfig);
+const db = getFirestore(fbApp);
+
+try{
+  await enableIndexedDbPersistence(db);
+}catch(e){
+  console.log('オフライン永続化は有効化できませんでした（複数タブ等）',e.code);
+}
+
+let syncTimer=null;
+let unsubscribe=null;
+let isRemoteUpdate=false;
+
+function showSync(msg){
+  const el=document.getElementById('sync-indicator');
+  el.textContent=msg;
+  el.style.opacity='1';
+  clearTimeout(showSync._t);
+  showSync._t=setTimeout(()=>el.style.opacity='0',1500);
+}
+
+window.cloudSave=function(storeName,data){
+  if(!storeName)return;
+  clearTimeout(syncTimer);
+  syncTimer=setTimeout(async()=>{
+    try{
+      showSync('☁ 保存中...');
+      await setDoc(doc(db,'stores',storeName),{
+        master:data.master,
+        invData:data.invData,
+        updatedAt:new Date().toISOString()
+      });
+      showSync('✓ 同期完了');
+    }catch(e){
+      console.error('保存エラー',e);
+      showSync('⚠ オフライン');
+    }
+  },600);
+};
+
+window.cloudSubscribe=function(storeName,onData){
+  if(unsubscribe){unsubscribe();unsubscribe=null;}
+  if(!storeName)return;
+  showSync('☁ 読み込み中...');
+  unsubscribe=onSnapshot(doc(db,'stores',storeName),(snap)=>{
+    if(snap.exists()){
+      const d=snap.data();
+      isRemoteUpdate=true;
+      onData(d);
+      isRemoteUpdate=false;
+      showSync('✓ 同期完了');
+    }else{
+      showSync('✓ 新規店舗');
+      onData(null);
+    }
+  },(err)=>{
+    console.error('購読エラー',err);
+    showSync('⚠ 接続エラー');
+  });
+};
+
+window.cloudUnsubscribe=function(){
+  if(unsubscribe){unsubscribe();unsubscribe=null;}
+};
+
+window.isRemoteUpdate=()=>isRemoteUpdate;
+</script>
 
 <script>
 const TONYAS=['マリンフーズ','南給','あじかん','イケワキ','セイカ','マルタカ','中央包装','山崎','市場','フレッシュ青果','その他'];
@@ -832,6 +919,20 @@ let curStore='', curTonya='';
 let master={}, invData={};
 let allFilter='';
 
+function initDefaultData(){
+  master={}; invData={};
+  TONYAS.forEach(t=>{master[t]=[];invData[t]=[];});
+  Object.entries(DEFAULT_SEED).forEach(([tonya,items])=>{
+    if(!TONYAS.includes(tonya))return;
+    items.forEach((item,i)=>{
+      const id=Date.now()+Math.random()*1000+i;
+      const m={id,name:item.name,unit:item.unit||'',price:item.price||0,caseType:item.caseType||'',caseQty:item.caseQty||0};
+      master[tonya].push(m);
+      invData[tonya].push({...m,qty:0});
+    });
+  });
+}
+
 function loadData(){
   const saved=localStorage.getItem(STORAGE_KEY);
   if(saved){
@@ -846,23 +947,40 @@ function loadData(){
       return;
     }catch(e){console.error(e);}
   }
-  TONYAS.forEach(t=>{master[t]=[];invData[t]=[];});
-  Object.entries(DEFAULT_SEED).forEach(([tonya,items])=>{
-    if(!TONYAS.includes(tonya))return;
-    items.forEach((item,i)=>{
-      const id=Date.now()+Math.random()*1000+i;
-      const m={id,name:item.name,unit:item.unit||'',price:item.price||0,caseType:item.caseType||'',caseQty:item.caseQty||0};
-      master[tonya].push(m);
-      invData[tonya].push({...m,qty:0});
-    });
-  });
+  initDefaultData();
   saveData();
+}
+
+function applyCloudData(d){
+  if(!d){
+    initDefaultData();
+  }else{
+    master=d.master||{};
+    invData=d.invData||{};
+    TONYAS.forEach(t=>{
+      if(!master[t])master[t]=[];
+      if(!invData[t])invData[t]=[];
+    });
+  }
+  try{localStorage.setItem(STORAGE_KEY,JSON.stringify({master,invData}));}catch(e){}
+  if(document.getElementById('sc-app') && !document.getElementById('sc-app').classList.contains('hidden')){
+    if(curTonya){
+      if(document.getElementById('panel-all').classList.contains('active'))renderAllList();
+      else renderInvList();
+    }else{
+      renderTonyaGrid();
+    }
+    updateStats();
+  }
 }
 
 function saveData(){
   try{
     localStorage.setItem(STORAGE_KEY,JSON.stringify({master,invData}));
   }catch(e){console.error('保存失敗',e);}
+  if(curStore && window.cloudSave && !(window.isRemoteUpdate && window.isRemoteUpdate())){
+    window.cloudSave(curStore,{master,invData});
+  }
 }
 
 function today(){const d=new Date();return d.getFullYear()+'/'+String(d.getMonth()+1).padStart(2,'0')+'/'+String(d.getDate()).padStart(2,'0');}
@@ -887,10 +1005,19 @@ function startApp(){
   document.getElementById('sc-app').classList.remove('hidden');
   document.getElementById('hdr-store').textContent=curStore;
   document.getElementById('hdr-tonya').style.display='none';
+  if(window.cloudSubscribe){
+    window.cloudSubscribe(curStore,(cloudData)=>{
+      applyCloudData(cloudData);
+      if(!cloudData){
+        saveData();
+      }
+    });
+  }
   renderTonyaGrid(); updateStats();
 }
 
 function goLogin(){
+  if(window.cloudUnsubscribe)window.cloudUnsubscribe();
   document.getElementById('sc-login').classList.remove('hidden');
   document.getElementById('sc-app').classList.add('hidden');
   window.scrollTo(0,0);
@@ -962,7 +1089,7 @@ function changeQty(id,delta,tonya){
   const t=tonya||curTonya;
   const item=invData[t].find(i=>i.id==id);
   if(item){
-    item.qty=Math.max(0,item.qty+delta);
+    item.qty=Math.max(0,Math.round((item.qty+delta)*100)/100);
     const inp=document.getElementById('qi-'+id);
     if(inp)inp.value=fmtQty(item.qty);
     updateTotals(id,item);
@@ -1038,12 +1165,18 @@ function itemCardHtml(i,tonya,showTonya){
       <div class="qty-ctrl">
         <button class="qty-btn" onclick="changeQty(${i.id},-1,'${tonya}')">−</button>
         <div class="qty-input-wrap">
-          <input class="qty-input" id="qi-${i.id}" type="number" min="0" step="0.01" inputmode="decimal" value="${fmtQty(i.qty)}" onchange="setQty(${i.id},this.value,'${tonya}')">
+          <input class="qty-input" id="qi-${i.id}" type="text" inputmode="decimal" pattern="[0-9]*\.?[0-9]*" value="${fmtQty(i.qty)}" onchange="setQty(${i.id},this.value,'${tonya}')">
           <span class="qty-unit">${i.unit||''}</span>
         </div>
         <button class="qty-btn" onclick="changeQty(${i.id},+1,'${tonya}')">＋</button>
       </div>
       <span class="inv-total" id="tot-${i.id}">${i.price&&i.qty?'¥'+Math.round(i.price*i.qty).toLocaleString():''}</span>
+    </div>
+    <div class="half-row">
+      <button class="half-btn" onclick="changeQty(${i.id},-0.5,'${tonya}')">−0.5</button>
+      <button class="half-btn" onclick="changeQty(${i.id},-0.1,'${tonya}')">−0.1</button>
+      <button class="half-btn" onclick="changeQty(${i.id},+0.1,'${tonya}')">＋0.1</button>
+      <button class="half-btn" onclick="changeQty(${i.id},+0.5,'${tonya}')">＋0.5</button>
     </div>
     ${caseBtns}
   </div>`;
@@ -1182,6 +1315,53 @@ function buildExportData(sep){
   return out;
 }
 
+function escXml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'}[c]));}
+
+function buildExcelHTML(){
+  const rows=nonZeroRows();
+  const shohin=rows.filter(r=>!isShizai(r.tonya));
+  const shizai=rows.filter(r=>isShizai(r.tonya));
+  
+  let html=`<html xmlns:o="urn:schemas-microsoft-com:office:office" xmlns:x="urn:schemas-microsoft-com:office:excel" xmlns="http://www.w3.org/TR/REC-html40"><head><meta charset="utf-8"><style>
+    table{border-collapse:collapse;font-family:Arial,"MS Gothic",sans-serif;font-size:11pt;}
+    td,th{border:1px solid #000;padding:5px 8px;vertical-align:middle;}
+    th{background:#D9E1F2;font-weight:bold;text-align:center;}
+    .sec-head{background:#FFE699;font-weight:bold;font-size:13pt;border:2px solid #000;}
+    .subtotal{background:#F2F2F2;font-weight:bold;font-size:13pt;border-top:2px solid #000;border-bottom:2px solid #000;}
+    .grand{background:#C6EFCE;font-weight:bold;font-size:16pt;border:3px solid #000;}
+    .right{text-align:right;mso-number-format:"\\#\\,\\#\\#0";}
+    .ttl{text-align:left;font-weight:bold;}
+    .meta{font-size:11pt;border:1px solid #000;}
+    .meta-lbl{background:#F2F2F2;font-weight:bold;}
+  </style></head><body>`;
+  
+  html+=`<table style="margin-bottom:12px;"><tr><td class="meta meta-lbl">店舗名</td><td class="meta" style="font-weight:bold;font-size:13pt;">${escXml(curStore)}</td></tr><tr><td class="meta meta-lbl">棚卸日</td><td class="meta">${today()}</td></tr></table>`;
+  
+  const mkSection=(title,data)=>{
+    if(!data.length)return '';
+    let h=`<table><tr><td colspan="6" class="sec-head">【${title}】</td></tr>`;
+    h+=`<tr><th>問屋</th><th>商品名</th><th>単位</th><th>原単価</th><th>数量</th><th>合計金額</th></tr>`;
+    data.forEach(i=>{
+      h+=`<tr><td>${escXml(i.tonya)}</td><td>${escXml(i.name)}</td><td style="text-align:center;">${escXml(i.unit||'')}</td><td class="right">${i.price}</td><td class="right">${fmtQty(i.qty)}</td><td class="right">${Math.round(i.price*i.qty)}</td></tr>`;
+    });
+    const sumQty=data.reduce((s,i)=>s+i.qty,0);
+    const sumVal=data.reduce((s,i)=>s+(i.price*i.qty),0);
+    h+=`<tr class="subtotal"><td class="ttl" colspan="4">${title}小計</td><td class="right">${fmtQty(sumQty)}</td><td class="right">${Math.round(sumVal).toLocaleString()}</td></tr>`;
+    h+=`</table><br>`;
+    return h;
+  };
+  
+  html+=mkSection('商品',shohin);
+  html+=mkSection('資材',shizai);
+  
+  const totalQty=rows.reduce((s,i)=>s+i.qty,0);
+  const totalVal=rows.reduce((s,i)=>s+(i.price*i.qty),0);
+  html+=`<table><tr class="grand"><td class="ttl" colspan="4">総合計</td><td class="right">${fmtQty(totalQty)}</td><td class="right">¥${Math.round(totalVal).toLocaleString()}</td></tr></table>`;
+  
+  html+='</body></html>';
+  return html;
+}
+
 function exportCSV(){
   const rows=nonZeroRows();
   if(!rows.length){toast('数量が記入された商品がありません');return;}
@@ -1194,7 +1374,7 @@ function exportCSV(){
 function exportXLS(){
   const rows=nonZeroRows();
   if(!rows.length){toast('数量が記入された商品がありません');return;}
-  const content=buildExportData('\t');
+  const content=buildExcelHTML();
   const blob=new Blob(['\uFEFF'+content],{type:'application/vnd.ms-excel;charset=utf-8'});
   downloadBlob(blob,fname('xls'));
   toast('Excelファイルをダウンロードしました');
@@ -1229,14 +1409,29 @@ function printAll(){
   const totalQty=rows.reduce((s,i)=>s+i.qty,0);
   const totalVal=rows.reduce((s,i)=>s+(i.price*i.qty),0);
   
-  let html=`<html><head><meta charset="utf-8"><title>棚卸リスト</title><style>body{font-family:sans-serif;font-size:13px;padding:20px}h2{margin-bottom:4px}h3{font-size:14px}p{color:#666;font-size:12px;margin-bottom:12px}table{width:100%;border-collapse:collapse;margin-bottom:10px}th,td{border:1px solid #ccc;padding:6px 10px;text-align:left}th{background:#f0f0f0}.grand{margin-top:16px;padding:12px;background:#E1F5EE;border:2px solid #1D9E75;border-radius:6px;font-size:14px;display:flex;justify-content:space-between;}.grand strong{color:#0F6E56;}</style></head><body>`;
+  let html=`<html><head><meta charset="utf-8"><title>棚卸リスト</title><style>
+    body{font-family:sans-serif;font-size:13px;padding:20px;max-width:900px;margin:0 auto;}
+    h2{margin-bottom:4px}h3{font-size:14px}
+    p{color:#666;font-size:12px;margin-bottom:12px}
+    table{width:100%;border-collapse:collapse;margin-bottom:10px}
+    th,td{border:1px solid #ccc;padding:6px 10px;text-align:left}
+    th{background:#f0f0f0}
+    .grand{margin-top:16px;padding:12px;background:#E1F5EE;border:2px solid #1D9E75;border-radius:6px;font-size:14px;display:flex;justify-content:space-between;}
+    .grand strong{color:#0F6E56;}
+    .toolbar{position:sticky;top:0;background:white;padding:10px 0;margin:-20px -20px 16px;padding:12px 20px;border-bottom:1px solid #ddd;display:flex;gap:10px;align-items:center;}
+    .toolbar button{padding:8px 16px;border:1px solid #ccc;border-radius:6px;background:white;cursor:pointer;font-size:13px;}
+    .toolbar .btn-back{background:#f5f5f5;}
+    .toolbar .btn-print{background:#1D9E75;color:white;border-color:#1D9E75;font-weight:bold;}
+    @media print{.toolbar{display:none;}body{padding:0;}}
+  </style></head><body>`;
+  html+=`<div class="toolbar"><button class="btn-back" onclick="window.close()">← 戻る</button><button class="btn-print" onclick="window.print()">🖨 印刷する</button><span style="color:#888;font-size:12px;margin-left:auto;">※ブラウザバック（←）でも戻れます</span></div>`;
   html+=`<h2>棚卸リスト — ${curStore}</h2><p>棚卸日: ${today()}</p>`;
   html+=mkTable('商品',shohin,'#0F6E56');
   html+=mkTable('資材',shizai,'#0C447C');
   html+=`<div class="grand"><strong>総合計</strong><span>${fmtQty(totalQty)}個 / <strong>¥${Math.round(totalVal).toLocaleString()}</strong></span></div>`;
   html+='</body></html>';
   const w=window.open('','_blank');
-  if(w){w.document.write(html); w.document.close(); setTimeout(()=>w.print(),300);}
+  if(w){w.document.write(html); w.document.close();}
   else{toast('ポップアップがブロックされました');}
 }
 
